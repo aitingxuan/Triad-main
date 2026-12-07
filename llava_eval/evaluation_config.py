@@ -8,8 +8,20 @@ from prompt.mvtec_2 import (
     MVTEC_0SHOT2_APPEARANCE_NOHINT,  # 外观描述，无格式限制
     DETAILMODE2_QUESTION,  # 解释模式
 )
-from prompt.cotm_v3 import COTMV3_PROMPT
+from prompt.cotm_v3 import COTMV3_INTRO, COTMV3_PROMPT, COTMV3_QUESTION
 BASE_PROMPT="Are there any defects in this image?\nA. Yes\nB. No\nAnswer with the option's letter from the given choices directly."
+
+
+def _pcb_cotm_v3_prompt(process_text):
+    """Wrap the PCB process text in the CoTMv3 template, dropping the old A/B question."""
+    context = process_text.split("Are there any defects")[0].rstrip()
+    return COTMV3_INTRO + context + COTMV3_QUESTION
+
+
+PCB_COTMV3_PROMPT = {
+    k: _pcb_cotm_v3_prompt(v)
+    for k, v in OTHER_DATASETS["pcb_bank"]["prompt_v1"].items()
+}
 
 SUPPORTED_QSET = {
     'mvtec': {
@@ -29,6 +41,7 @@ SUPPORTED_QSET = {
     'pcb_bank': {
         'v0': BASE_PROMPT,
         'prod_v1': OTHER_DATASETS["pcb_bank"]["prompt_v1"],
+        'cotm_v3': PCB_COTMV3_PROMPT,
     },
     'WFDD': {
         'v0': BASE_PROMPT,
