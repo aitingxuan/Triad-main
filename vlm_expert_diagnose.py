@@ -255,9 +255,36 @@ def disagreement_level(map_a: np.ndarray, map_b: np.ndarray) -> float:
 class LLaVAExpertJudge:
     def __init__(self, model_path: str, device: str = "cuda:0",
                  dtype: str = "bfloat16", load_in_4bit: bool = False):
+        from transformers import AutoConfig
+
         self.model_path = model_path
         self.device = device
+        model_cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+
+        # 选择与权重结构匹配的模型类。
+        # 本仓库权重是 LLaVA-OneVision(SigLIP+Qwen2)：
+        #   必须用 LlavaOnevisionForConditionalGeneration 才能对上
+        #   vision_tower / multi_modal_projector / language_model 的 key。
+        # 用 AutoModelForVision2Seq 会误实例化成 LLaVA-1.5 的
+        #   LlavaForConditionalGeneration，导致权重几乎全部随机初始化、且
+        #   image_token_index 越界触发 CUDA device-side assert。
+        vis_cfg = getattr(model_cfg, "vision_config", None)
+        vis_type = str(getattr(vis_cfg, "model_type", "")).lower()
+        is_onevision = ("onevision" in str(getattr(model_cfg, "model_type", "")).lower()
+                        or vis_type.startswith("siglip"))
+        if is_onevision:
+            from transformers import LlavaOnevisionForConditionalGeneration as ModelCls
+        else:
+            ModelCls = AutoModelForVision2Seq
+
         self.processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+        # OneVision 的旧 preprocessor_config 有时缺这两个字段，补齐以免图像 token 展开报错/告警
+        if getattr(self.processor, "patch_size", None) is None:
+            self.processor.patch_size = int(getattr(vis_cfg, "patch_size", 14) or 14)
+        if getattr(self.processor, "vision_feature_select_strategy", None) is None:
+            self.processor.vision_feature_select_strategy = getattr(
+                model_cfg, "vision_feature_select_strategy", "default") or "default"
+
         kwargs = dict(
             torch_dtype={"bfloat16": torch.bfloat16, "float16": torch.float16,
                          "float32": torch.float32}.get(dtype, torch.bfloat16),
@@ -272,7 +299,7 @@ class LLaVAExpertJudge:
                 bnb_4bit_quant_type="nf4",
                 bnb_4bit_use_double_quant=True,
             )
-        self.model = AutoModelForVision2Seq.from_pretrained(model_path, **kwargs)
+        self.model = ModelCls.from_pretrained(model_path, **kwargs)
         self.model.eval()
 
     @staticmethod
