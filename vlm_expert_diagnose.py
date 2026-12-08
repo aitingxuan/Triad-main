@@ -252,55 +252,131 @@ def disagreement_level(map_a: np.ndarray, map_b: np.ndarray) -> float:
 # --------------------------------------------------------------------------- #
 # VLM 推理（LLaVA-1.6-OV）
 # --------------------------------------------------------------------------- #
+_QWEN2_7B = dict(
+    intermediate_size=18944, num_hidden_layers=28, num_attention_heads=28,
+    num_key_value_heads=4, head_dim=128, max_position_embeddings=32768,
+    rms_norm_eps=1e-6, hidden_act="silu", rope_theta=1000000.0,
+    tie_word_embeddings=False, vocab_size=152064, attention_bias=True,
+)
+_SIGLIP_SO400M = dict(
+    hidden_size=1152, num_hidden_layers=27, num_attention_heads=16,
+    intermediate_size=4304, patch_size=14, image_size=384,
+)
+
+
+def _read_ckpt_meta(model_path: str) -> dict:
+    """从 safetensors 索引里读真实维度，避免被 config.json 的默认值误导。"""
+    import glob
+    import re
+    meta: dict[str, int] = {}
+    try:
+        from safetensors import safe_open
+    except Exception:
+        return meta
+    idx = os.path.join(model_path, "model.safetensors.index.json")
+    name2file = None
+    if os.path.exists(idx):
+        name2file = json.load(open(idx, encoding="utf-8"))["weight_map"]
+        names = list(name2file.keys())
+    else:
+        names = []
+        for fn in glob.glob(os.path.join(model_path, "*.safetensors")):
+            with safe_open(fn, framework="pt") as f:
+                names.extend(list(f.keys()))
+
+    for name in names:
+        if "language_model" in name:
+            m = re.search(r"\.layers\.(\d+)\.", name)
+            if m:
+                meta["n_layers"] = max(meta.get("n_layers", 0), int(m.group(1)) + 1)
+        if name.endswith("embed_tokens.weight") and name2file is not None:
+            with safe_open(os.path.join(model_path, name2file[name]), framework="pt") as f:
+                shp = f.get_slice(name).get_shape()
+            meta["vocab_size"], meta["text_hidden"] = int(shp[0]), int(shp[1])
+    # 没有索引时用一个文件读 embed 形状
+    if "text_hidden" not in meta and name2file is None:
+        for fn in glob.glob(os.path.join(model_path, "*.safetensors")):
+            with safe_open(fn, framework="pt") as f:
+                for name in f.keys():
+                    if name.endswith("embed_tokens.weight"):
+                        shp = f.get_slice(name).get_shape()
+                        meta["vocab_size"], meta["text_hidden"] = int(shp[0]), int(shp[1])
+    return meta
+
+
 class LLaVAExpertJudge:
     def __init__(self, model_path: str, device: str = "cuda:0",
                  dtype: str = "bfloat16", load_in_4bit: bool = False):
-        from transformers import AutoConfig
-
         self.model_path = model_path
         self.device = device
-        model_cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 
-        # 选择与权重结构匹配的模型类。
-        # 本仓库权重是 LLaVA-OneVision(SigLIP+Qwen2)：
-        #   必须用 LlavaOnevisionForConditionalGeneration 才能对上
-        #   vision_tower / multi_modal_projector / language_model 的 key。
-        # 用 AutoModelForVision2Seq 会误实例化成 LLaVA-1.5 的
-        #   LlavaForConditionalGeneration，导致权重几乎全部随机初始化、且
-        #   image_token_index 越界触发 CUDA device-side assert。
-        vis_cfg = getattr(model_cfg, "vision_config", None)
-        vis_type = str(getattr(vis_cfg, "model_type", "")).lower()
-        is_onevision = ("onevision" in str(getattr(model_cfg, "model_type", "")).lower()
-                        or vis_type.startswith("siglip"))
-        if is_onevision:
-            from transformers import LlavaOnevisionForConditionalGeneration as ModelCls
-        else:
-            ModelCls = AutoModelForVision2Seq
+        with open(os.path.join(model_path, "config.json"), encoding="utf-8") as f:
+            raw = json.load(f)
+        meta = _read_ckpt_meta(model_path)
 
-        self.processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
-        # OneVision 的旧 preprocessor_config 有时缺这两个字段，补齐以免图像 token 展开报错/告警
-        if getattr(self.processor, "patch_size", None) is None:
-            self.processor.patch_size = int(getattr(vis_cfg, "patch_size", 14) or 14)
-        if getattr(self.processor, "vision_feature_select_strategy", None) is None:
-            self.processor.vision_feature_select_strategy = getattr(
-                model_cfg, "vision_feature_select_strategy", "default") or "default"
+        vis_raw = raw.get("vision_config") or {}
+        vis_type = str(vis_raw.get("model_type", "")).lower()
+        is_onevision = ("image_newline" in raw
+                        or "onevision" in str(raw.get("model_type", "")).lower()
+                        or vis_type.startswith("siglip")
+                        or meta.get("text_hidden") == 3584)
 
-        kwargs = dict(
-            torch_dtype={"bfloat16": torch.bfloat16, "float16": torch.float16,
-                         "float32": torch.float32}.get(dtype, torch.bfloat16),
-            trust_remote_code=True,
-            device_map="auto",
-        )
+        torch_dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16,
+                       "float32": torch.float32}.get(dtype, torch.bfloat16)
+        kwargs = dict(torch_dtype=torch_dtype, device_map="auto")
         if load_in_4bit:
             from transformers import BitsAndBytesConfig
             kwargs["quantization_config"] = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_compute_dtype=kwargs["torch_dtype"],
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_use_double_quant=True,
+                load_in_4bit=True, bnb_4bit_compute_dtype=torch_dtype,
+                bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
             )
-        self.model = ModelCls.from_pretrained(model_path, **kwargs)
+
+        if is_onevision:
+            from transformers import LlavaOnevisionForConditionalGeneration as ModelCls
+            from transformers.models.llava_onevision.configuration_llava_onevision import (
+                LlavaOnevisionConfig,
+            )
+            # 按权重真实维度重建 config，避免 model_type=llava 被解析成默认 4096
+            tc = dict(raw.get("text_config") or {})
+            tc.setdefault("model_type", "qwen2")
+            if "text_hidden" in meta:
+                tc["hidden_size"] = meta["text_hidden"]
+            if "vocab_size" in meta:
+                tc["vocab_size"] = meta["vocab_size"]
+            if "n_layers" in meta:
+                tc["num_hidden_layers"] = meta["n_layers"]
+            if tc.get("hidden_size") == 3584:
+                for k, v in _QWEN2_7B.items():
+                    tc.setdefault(k, v)
+            vc = dict(vis_raw)
+            vc.setdefault("model_type", "siglip_vision_model")
+            for k, v in _SIGLIP_SO400M.items():
+                vc.setdefault(k, v)
+
+            ov_kwargs = dict(vision_config=vc, text_config=tc)
+            if raw.get("image_token_index") is not None:
+                ov_kwargs["image_token_index"] = int(raw["image_token_index"])
+            if raw.get("image_seq_length") is not None:
+                ov_kwargs["image_seq_length"] = int(raw["image_seq_length"])
+            if raw.get("vision_feature_select_strategy"):
+                ov_kwargs["vision_feature_select_strategy"] = raw["vision_feature_select_strategy"]
+            cfg = LlavaOnevisionConfig(**ov_kwargs)
+            print(f"[load] onevision  text_hidden={cfg.text_config.hidden_size} "
+                  f"layers={cfg.text_config.num_hidden_layers} vocab={cfg.text_config.vocab_size} "
+                  f"vision_hidden={cfg.vision_config.hidden_size} "
+                  f"image_token_index={cfg.image_token_index}")
+            self.model = ModelCls.from_pretrained(model_path, config=cfg, **kwargs)
+        else:
+            self.model = AutoModelForVision2Seq.from_pretrained(
+                model_path, trust_remote_code=True, **kwargs)
         self.model.eval()
+
+        self.processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+        if getattr(self.processor, "patch_size", None) is None:
+            self.processor.patch_size = int(_SIGLIP_SO400M["patch_size"])
+        if getattr(self.processor, "vision_feature_select_strategy", None) is None:
+            self.processor.vision_feature_select_strategy = raw.get(
+                "vision_feature_select_strategy", "default") or "default"
 
     @staticmethod
     def build_prompt(stem: str, process_hint: str = "") -> str:
