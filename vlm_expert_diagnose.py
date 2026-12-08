@@ -252,131 +252,36 @@ def disagreement_level(map_a: np.ndarray, map_b: np.ndarray) -> float:
 # --------------------------------------------------------------------------- #
 # VLM 推理（LLaVA-1.6-OV）
 # --------------------------------------------------------------------------- #
-_QWEN2_7B = dict(
-    intermediate_size=18944, num_hidden_layers=28, num_attention_heads=28,
-    num_key_value_heads=4, head_dim=128, max_position_embeddings=32768,
-    rms_norm_eps=1e-6, hidden_act="silu", rope_theta=1000000.0,
-    tie_word_embeddings=False, vocab_size=152064, attention_bias=True,
-)
-_SIGLIP_SO400M = dict(
-    hidden_size=1152, num_hidden_layers=27, num_attention_heads=16,
-    intermediate_size=4304, patch_size=14, image_size=384,
-)
-
-
-def _read_ckpt_meta(model_path: str) -> dict:
-    """从 safetensors 索引里读真实维度，避免被 config.json 的默认值误导。"""
-    import glob
-    import re
-    meta: dict[str, int] = {}
-    try:
-        from safetensors import safe_open
-    except Exception:
-        return meta
-    idx = os.path.join(model_path, "model.safetensors.index.json")
-    name2file = None
-    if os.path.exists(idx):
-        name2file = json.load(open(idx, encoding="utf-8"))["weight_map"]
-        names = list(name2file.keys())
-    else:
-        names = []
-        for fn in glob.glob(os.path.join(model_path, "*.safetensors")):
-            with safe_open(fn, framework="pt") as f:
-                names.extend(list(f.keys()))
-
-    for name in names:
-        if "language_model" in name:
-            m = re.search(r"\.layers\.(\d+)\.", name)
-            if m:
-                meta["n_layers"] = max(meta.get("n_layers", 0), int(m.group(1)) + 1)
-        if name.endswith("embed_tokens.weight") and name2file is not None:
-            with safe_open(os.path.join(model_path, name2file[name]), framework="pt") as f:
-                shp = f.get_slice(name).get_shape()
-            meta["vocab_size"], meta["text_hidden"] = int(shp[0]), int(shp[1])
-    # 没有索引时用一个文件读 embed 形状
-    if "text_hidden" not in meta and name2file is None:
-        for fn in glob.glob(os.path.join(model_path, "*.safetensors")):
-            with safe_open(fn, framework="pt") as f:
-                for name in f.keys():
-                    if name.endswith("embed_tokens.weight"):
-                        shp = f.get_slice(name).get_shape()
-                        meta["vocab_size"], meta["text_hidden"] = int(shp[0]), int(shp[1])
-    return meta
+# 这套权重是 Triad 的 LLaVA-NeXT 原生检查点（SigLIP + Qwen2），
+# 必须用仓库自带的 loader 加载（llava_eval/simple_model_worker.py -> llava.model.builder.load_pretrained_model），
+# 与 llava_eval/evaluate.py 完全一致。不能用 HF 的 LlavaForConditionalGeneration /
+# LlavaOnevisionForConditionalGeneration：那份 checkpoint 的 key/结构是 NeXT 原生的，
+# HF 类永远对不上，且图像 token / image_sizes 处理也不兼容。
+_REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+for _sub in ("LLaVA-NeXT", "llava_eval"):
+    _p = os.path.join(_REPO_DIR, _sub)
+    if _p not in sys.path:
+        sys.path.append(_p)
 
 
 class LLaVAExpertJudge:
     def __init__(self, model_path: str, device: str = "cuda:0",
-                 dtype: str = "bfloat16", load_in_4bit: bool = False):
+                 dtype: str = "bfloat16", load_in_4bit: bool = False,
+                 use_flash_attn: bool = False, max_new_tokens: int = 16):
+        # 与 evaluate.py 使用同一个封装（内部走 load_pretrained_model 加载 LlavaQwenForCausalLM）
+        from simple_model_worker import SimpleModelWrapper
+
+        model_path = str(model_path).rstrip("/")
+        model_name = os.path.basename(model_path)
         self.model_path = model_path
-        self.device = device
-
-        with open(os.path.join(model_path, "config.json"), encoding="utf-8") as f:
-            raw = json.load(f)
-        meta = _read_ckpt_meta(model_path)
-
-        vis_raw = raw.get("vision_config") or {}
-        vis_type = str(vis_raw.get("model_type", "")).lower()
-        is_onevision = ("image_newline" in raw
-                        or "onevision" in str(raw.get("model_type", "")).lower()
-                        or vis_type.startswith("siglip")
-                        or meta.get("text_hidden") == 3584)
-
-        torch_dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16,
-                       "float32": torch.float32}.get(dtype, torch.bfloat16)
-        kwargs = dict(torch_dtype=torch_dtype, device_map="auto")
-        if load_in_4bit:
-            from transformers import BitsAndBytesConfig
-            kwargs["quantization_config"] = BitsAndBytesConfig(
-                load_in_4bit=True, bnb_4bit_compute_dtype=torch_dtype,
-                bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
-            )
-
-        if is_onevision:
-            from transformers import LlavaOnevisionForConditionalGeneration as ModelCls
-            from transformers.models.llava_onevision.configuration_llava_onevision import (
-                LlavaOnevisionConfig,
-            )
-            # 按权重真实维度重建 config，避免 model_type=llava 被解析成默认 4096
-            tc = dict(raw.get("text_config") or {})
-            tc.setdefault("model_type", "qwen2")
-            if "text_hidden" in meta:
-                tc["hidden_size"] = meta["text_hidden"]
-            if "vocab_size" in meta:
-                tc["vocab_size"] = meta["vocab_size"]
-            if "n_layers" in meta:
-                tc["num_hidden_layers"] = meta["n_layers"]
-            if tc.get("hidden_size") == 3584:
-                for k, v in _QWEN2_7B.items():
-                    tc.setdefault(k, v)
-            vc = dict(vis_raw)
-            vc.setdefault("model_type", "siglip_vision_model")
-            for k, v in _SIGLIP_SO400M.items():
-                vc.setdefault(k, v)
-
-            ov_kwargs = dict(vision_config=vc, text_config=tc)
-            if raw.get("image_token_index") is not None:
-                ov_kwargs["image_token_index"] = int(raw["image_token_index"])
-            if raw.get("image_seq_length") is not None:
-                ov_kwargs["image_seq_length"] = int(raw["image_seq_length"])
-            if raw.get("vision_feature_select_strategy"):
-                ov_kwargs["vision_feature_select_strategy"] = raw["vision_feature_select_strategy"]
-            cfg = LlavaOnevisionConfig(**ov_kwargs)
-            print(f"[load] onevision  text_hidden={cfg.text_config.hidden_size} "
-                  f"layers={cfg.text_config.num_hidden_layers} vocab={cfg.text_config.vocab_size} "
-                  f"vision_hidden={cfg.vision_config.hidden_size} "
-                  f"image_token_index={cfg.image_token_index}")
-            self.model = ModelCls.from_pretrained(model_path, config=cfg, **kwargs)
-        else:
-            self.model = AutoModelForVision2Seq.from_pretrained(
-                model_path, trust_remote_code=True, **kwargs)
-        self.model.eval()
-
-        self.processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
-        if getattr(self.processor, "patch_size", None) is None:
-            self.processor.patch_size = int(_SIGLIP_SO400M["patch_size"])
-        if getattr(self.processor, "vision_feature_select_strategy", None) is None:
-            self.processor.vision_feature_select_strategy = raw.get(
-                "vision_feature_select_strategy", "default") or "default"
+        self.max_new_tokens = int(max_new_tokens)
+        # SimpleModelWorker(model_path, model_base, model_name, device,
+        #                   load_8bit, load_4bit, use_flash_attn, image_aspect_ratio)
+        self.worker = SimpleModelWrapper(
+            model_path, None, model_name, device,
+            False, bool(load_in_4bit), bool(use_flash_attn),
+        )
+        print(f"[load] SimpleModelWrapper ready  model_name={model_name}")
 
     @staticmethod
     def build_prompt(stem: str, process_hint: str = "") -> str:
@@ -399,32 +304,38 @@ class LLaVAExpertJudge:
         """返回 (pred, raw_response)，pred in {'A','B','UNKNOWN'}"""
         pil = PILImage.fromarray(image_rgb.astype(np.uint8))
         prompt = self.build_prompt(stem, process_hint)
-        inputs = self.processor(text=prompt, images=[pil], return_tensors="pt")
-        dev = next(self.model.parameters()).device
-        inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
-        with torch.no_grad():
-            out = self.model.generate(
-                **inputs,
-                max_new_tokens=8,
-                do_sample=False,
-                num_beams=1,
-            )
-        input_len = inputs["input_ids"].shape[1]
-        gen = out[:, input_len:]
-        raw = self.processor.tokenizer.batch_decode(gen, skip_special_tokens=True)[0]
+        # 与 evaluate.py 调用方式一致：text + images 交给 worker 做 <image> 注入、
+        # 图像预处理(tokenizer_image_token 占位)、生成与解码。
+        inputs = {
+            "text": prompt,
+            "images": [pil],
+            "temperature": 0.0,
+            "top_p": 0.7,
+            "max_new_tokens": self.max_new_tokens,
+        }
+        _, out = self.worker.single_qa(inputs)
+        raw = (out or "").strip()
         pred = self._parse_ab(raw)
-        return pred, raw.strip()
+        return pred, raw
 
     @staticmethod
     def _parse_ab(text: str) -> str:
-        t = text.upper()
-        for ch in t:
-            if ch in ("A", "B"):
-                return ch
-        if "EXPERT A" in t or "EXPERTA" in t:
+        import re
+        t = (text or "").strip()
+        # 去掉 markdown / 引号 / 括号等前导噪声，只看首个有效字符
+        t2 = t.lstrip(" \t\r\n*#`\"'([{<")
+        if t2 and t2[0].upper() in ("A", "B"):
+            nxt = t2[1] if len(t2) > 1 else ""
+            if not nxt.isalpha():
+                return t2[0].upper()
+        low = t.lower()
+        if "expert a" in low or "experta" in low:
             return "A"
-        if "EXPERT B" in t or "EXPERTB" in t:
+        if "expert b" in low or "expertb" in low:
             return "B"
+        m = re.search(r"(?<![A-Za-z])([AB])(?![A-Za-z])", t)
+        if m:
+            return m.group(1)
         return "UNKNOWN"
 
 
