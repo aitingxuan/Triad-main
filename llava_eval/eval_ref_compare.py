@@ -217,7 +217,7 @@ def main() -> None:
             "conv_template": tmpl,
             "main_text": text,
         }
-        state, out = m.single_qa(inputs)  # (state, letter) for ab_tau path
+        state, out = worker.single_qa(inputs)  # (state, letter) for ab_tau path
         lad = m.last_ab_decision or {}
         p_a = lad.get("p_A")
         p_b = lad.get("p_B")
@@ -365,7 +365,7 @@ def main() -> None:
                     "main_text": q,
                 }
                 try:
-                    state2, out2 = m.single_qa(inputs)
+                    state2, out2 = worker.single_qa(inputs)
                     lad2 = m.last_ab_decision or {}
                     letter2 = str(lad2.get("pred_letter") or out2 or "A").strip().upper()
                     p_a2 = lad2.get("p_A")
