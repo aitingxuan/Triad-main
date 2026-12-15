@@ -30,6 +30,7 @@ import csv
 import json
 import math
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -284,8 +285,9 @@ class LLaVAExpertJudge:
         print(f"[load] SimpleModelWrapper ready  model_name={model_name}")
 
     @staticmethod
-    def build_prompt(stem: str, process_hint: str = "") -> str:
+    def build_prompt(stem: str, process_hint: str = "", kb_block: str = "") -> str:
         ctx = f"\nProduction process context: {process_hint}" if process_hint else ""
+        kb = f"\n{kb_block.rstrip()}\n" if kb_block else ""
         return (
             "You are an industrial anomaly inspection assistant.\n"
             "You are given ONE composite image containing three panels:\n"
@@ -296,14 +298,15 @@ class LLaVAExpertJudge:
             "Task: judge which expert's heatmap better highlights the true defective region.\n"
             "Answer with exactly ONE token: A or B.\n"
             "If uncertain, still pick the one that looks more plausible.\n"
-            f"Sample: {stem}{ctx}\n"
+            f"Sample: {stem}{ctx}{kb}\n"
             "Answer:"
         )
 
-    def judge(self, image_rgb: np.ndarray, stem: str, process_hint: str = "") -> tuple[str, str]:
+    def judge(self, image_rgb: np.ndarray, stem: str, process_hint: str = "",
+              kb_block: str = "") -> tuple[str, str]:
         """返回 (pred, raw_response)，pred in {'A','B','UNKNOWN'}"""
         pil = PILImage.fromarray(image_rgb.astype(np.uint8))
-        prompt = self.build_prompt(stem, process_hint)
+        prompt = self.build_prompt(stem, process_hint, kb_block)
         # 与 evaluate.py 调用方式一致：text + images 交给 worker 做 <image> 注入、
         # 图像预处理(tokenizer_image_token 占位)、生成与解码。
         inputs = {
@@ -615,6 +618,15 @@ def main():
     ap.add_argument("--max-per-cat", type=int, default=None, help="每类最多样本数（调试用）")
     ap.add_argument("--out", type=str, default="./diagnose_report.json", help="诊断报告输出路径")
     args = ap.parse_args()
+
+    # 让 --device cuda:N 真正生效：LLaVA-NeXT 的 load_pretrained_model 用 device_map="auto"，
+    # 会忽略 device 参数并在所有可见 GPU 上切分。必须在任何 CUDA 初始化前用
+    # CUDA_VISIBLE_DEVICES 限制可见卡（然后进程内统一是 cuda:0）。
+    _m = re.match(r"^cuda:(\d+)$", str(args.device or ""))
+    if _m and "CUDA_VISIBLE_DEVICES" not in os.environ:
+        os.environ["CUDA_VISIBLE_DEVICES"] = _m.group(1)
+        print(f"[gpu] CUDA_VISIBLE_DEVICES={_m.group(1)}")
+        args.device = "cuda:0"
 
     cfg = load_config(args.config)
     run_diagnose(args, cfg)
