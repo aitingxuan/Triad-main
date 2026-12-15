@@ -175,7 +175,8 @@ def main() -> None:
             t = _youden(scores, labels)
             if t is not None:
                 thr[c] = t
-        print(f"[ref-compare] expert thresholds from GT: { {k: round(v, 4) for k, v in thr.items()} }")
+        thr_lines = ", ".join(f"{c}:{round(t, 4)}" for c, t in thr.items())
+        print(f"[ref-compare] expert thresholds from GT: {{{thr_lines}}}")
     elif args.expert_thr_json:
         thr = json.load(open(args.expert_thr_json, encoding="utf-8"))
         print(f"[ref-compare] expert thresholds from json: {args.expert_thr_json}")
@@ -268,8 +269,13 @@ def main() -> None:
                 "p_A": p_a_f,
             })
 
-    print(f"[ref-compare] pass1 done n={len(eval_datas)} triggered={sum(1 for r in pass1.values() if r['trigger'])} "
-          f"pool sizes={{k: {len(v) for k, v in pool.items()}}}")
+    triggered_count = sum(1 for r in pass1.values() if r["trigger"])
+    pool_parts = [f"{k}:{len(v)}" for k, v in pool.items()]
+    pool_summary = ", ".join(pool_parts)
+    print(
+        f"[ref-compare] pass1 done n={len(eval_datas)} "
+        f"triggered={triggered_count} pool sizes={{{pool_summary}}}"
+    )
 
     # ---------- pass 2 ----------
     def build_ref_text(subset_name, n_refs, mode):
