@@ -56,7 +56,6 @@ if _HERE not in sys.path:
 from evaluate import (  # noqa: E402
     data_read,
     _resolve_prompt,
-    _generic_v0_prompt,
     SUPPORTED_QSET,
 )
 from simple_model_worker import SimpleModelWrapper  # noqa: E402
@@ -102,37 +101,37 @@ def _expert_verdict(musc, thr):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    # model / data
-    ap.add_argument("--model-path", type=str, required=True)
-    ap.add_argument("--model-base", type=str, default=None)
-    ap.add_argument("--model-name", type=str, default=None)
-    ap.add_argument("--use-flash-attn", action="store_true")
-    ap.add_argument("--overwrite-image-aspect-ratio", type=str, default=None)
+    # model / data (accept both hyphen and underscore spellings)
+    ap.add_argument("--model-path", "--model_path", type=str, required=True)
+    ap.add_argument("--model-base", "--model_base", type=str, default=None)
+    ap.add_argument("--model-name", "--model_name", type=str, default=None)
+    ap.add_argument("--use-flash-attn", "--use_flash_attn", action="store_true")
+    ap.add_argument("--overwrite-image-aspect-ratio", "--overwrite_image_aspect_ratio", type=str, default=None)
     ap.add_argument("--ds", type=str, default="mvtec")
-    ap.add_argument("--data-path", type=str, default="./evaluation/")
-    ap.add_argument("--text-src", type=str, default="config:v0")
+    ap.add_argument("--data-path", "--data_path", type=str, default="./evaluation/")
+    ap.add_argument("--text-src", "--text_src", type=str, default="config:v0")
     ap.add_argument("--subset", type=str, default="all")
     ap.add_argument("--from", type=str, default="question_musc.jsonl", dest="question_file")
     ap.add_argument("--to", type=str, default="answer_refcmp.json", dest="answer_file")
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--temperature", type=float, default=0.0)
-    ap.add_argument("--top-p", type=float, default=0.7, dest="top_p")
-    ap.add_argument("--max-new-tokens", type=int, default=512)
+    ap.add_argument("--top-p", "--top_p", type=float, default=0.7, dest="top_p")
+    ap.add_argument("--max-new-tokens", "--max_new_tokens", type=int, default=512, dest="max_new_tokens")
     # experiment
-    ap.add_argument("--ref-mode", type=str, default="compare",
-                    choices=["none", "readd", "refs_orig", "compare"])
-    ap.add_argument("--ref-k", type=int, default=4, dest="ref_k")
+    ap.add_argument("--ref-mode", "--ref_mode", type=str, default="compare",
+                    choices=["none", "readd", "refs_orig", "compare"], dest="ref_mode")
+    ap.add_argument("--ref-k", "--ref_k", type=int, default=4, dest="ref_k")
     ap.add_argument("--trigger", type=str, default="band",
                     choices=["band", "disagree", "both"])
-    ap.add_argument("--band-lo", type=float, default=0.4, dest="band_lo")
-    ap.add_argument("--band-hi", type=float, default=0.7, dest="band_hi")
-    ap.add_argument("--expert-thr-from-gt", action="store_true", dest="expert_thr_from_gt")
-    ap.add_argument("--expert-thr-json", type=str, default=None, dest="expert_thr_json")
-    ap.add_argument("--expert-thr", type=float, default=None, dest="expert_thr")
-    ap.add_argument("--pool-gate", type=str, default="llm", choices=["llm", "both"])
-    ap.add_argument("--good-conf", type=float, default=0.2, dest="good_conf")
-    ap.add_argument("--pool-thr", type=float, default=None, dest="pool_thr")
+    ap.add_argument("--band-lo", "--band_lo", type=float, default=0.4, dest="band_lo")
+    ap.add_argument("--band-hi", "--band_hi", type=float, default=0.7, dest="band_hi")
+    ap.add_argument("--expert-thr-from-gt", "--expert_thr_from_gt", action="store_true", dest="expert_thr_from_gt")
+    ap.add_argument("--expert-thr-json", "--expert_thr_json", type=str, default=None, dest="expert_thr_json")
+    ap.add_argument("--expert-thr", "--expert_thr", type=float, default=None, dest="expert_thr")
+    ap.add_argument("--pool-gate", "--pool_gate", type=str, default="llm", choices=["llm", "both"], dest="pool_gate")
+    ap.add_argument("--good-conf", "--good_conf", type=float, default=0.2, dest="good_conf")
+    ap.add_argument("--pool-thr", "--pool_thr", type=float, default=None, dest="pool_thr")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
@@ -277,8 +276,7 @@ def main() -> None:
         name = str(subset_name or "object").replace("_", " ")
         tokens = (DEFAULT_IMAGE_TOKEN + "\n") * (n_refs + 1)
         if mode == "compare":
-            q = (tokens +
-                 f"The first image shows a test {name}. The next {n_refs} images are KNOWN-NORMAL examples of the same product (no defects).\n"
+            q = (tokens +                 f"The first image shows a test {name}. The next {n_refs} images are KNOWN-NORMAL examples of the same product (no defects).\n"
                  "Question: Is there any real defect in the FIRST image that is NOT present in the normal examples?\n"
                  "A. Yes, the first image has a real defect (not explained by the normal examples).\n"
                  "B. No, the first image looks consistent with the normal examples (no real defect).\n"
@@ -288,8 +286,8 @@ def main() -> None:
                  f"The first image is the test {name}; the next {n_refs} images are normal examples of the same product (known good).\n"
                  f"Are there any defects on the {name} in the FIRST image?\n"
                  "A. Yes\nB. No\nAnswer with the option's letter from the given choices directly.")
-        else:  # readd (single image)
-            q = (_generic_v0_prompt(subset_name) if not str(text).strip() else text)
+        else:
+            raise ValueError(f"build_ref_text unsupported mode={mode!r}")
         return q
 
     v0_prompt_cache = {}
@@ -315,22 +313,34 @@ def main() -> None:
         final_letter = letter1
         final_source = "pass1"
         refs_used = []
+        human_text = v0_prompt_for(subset)
 
         if trigger and args.ref_mode != "none":
-            cand = [c for c in pool[subset] if c["id"] != r["id"]]
-            take = min(args.ref_k, len(cand))
-            if take > 0:
-                order = rng.permutation(len(cand))[:take]
-                refs = [cand[i] for i in order]
-                refs_used = [c["image"] for c in refs]
-                imgs = [_open_image(data_dir, r["image"])] + [_open_image(data_dir, c["image"]) for c in refs]
-                mode = args.ref_mode
-                if mode == "readd":
-                    q = v0_prompt_for(subset)
-                    test_imgs = [imgs[0]]
+            mode = args.ref_mode
+            if mode == "readd":
+                # control C1: re-ask original question on the test image only
+                q = v0_prompt_for(subset)
+                test_imgs = [_open_image(data_dir, r["image"])]
+                final_source = "readd"
+            else:
+                cand = [c for c in pool[subset] if c["id"] != r["id"]]
+                take = min(args.ref_k, len(cand))
+                if take <= 0:
+                    q = None
+                    test_imgs = None
+                    final_source = "pass1_no_pool"
                 else:
+                    order = rng.permutation(len(cand))[:take]
+                    refs = [cand[i] for i in order]
+                    refs_used = [c["image"] for c in refs]
+                    test_imgs = [_open_image(data_dir, r["image"])] + [
+                        _open_image(data_dir, c["image"]) for c in refs
+                    ]
                     q = build_ref_text(subset, take, mode)
-                    test_imgs = imgs
+                    human_text = q
+                    final_source = mode
+
+            if q is not None:
                 inputs = {
                     "images": test_imgs,
                     "text": q,
@@ -359,13 +369,9 @@ def main() -> None:
                     letter2 = letter1
                     r["p_A2"] = float("nan")
                 final_letter = letter2
-                final_source = args.ref_mode if mode != "readd" else "readd"
                 r["refs"] = refs_used
-            else:
-                final_source = "pass1_no_pool"
         r["final_letter"] = final_letter
         r["final_source"] = final_source
-        r["final_q_text"] = None  # keep entries light
 
         if trigger:
             n_triggered += 1
@@ -412,16 +418,17 @@ def main() -> None:
             "final_letter": final_letter,
             "final_source": final_source,
             "conversations": [
-                {"from": "human", "value": (build_ref_text(subset, len(refs_used), args.ref_mode) if refs_used else v0_prompt_for(subset))},
+                {"from": "human", "value": human_text},
                 {"from": "gpt", "value": final_letter},
             ],
         }
         answers.append(entry)
 
-    ans_dir = os.path.dirname(os.path.abspath(args.answer_file))
+    answer_path = args.answer_file  # relative to CWD (consistent across versions)
+    ans_dir = os.path.dirname(os.path.abspath(answer_path))
     if ans_dir:
         os.makedirs(ans_dir, exist_ok=True)
-    with open(args.answer_file, "w", encoding="utf-8") as f:
+    with open(answer_path, "w", encoding="utf-8") as f:
         json.dump(answers, f, ensure_ascii=False, indent=2)
 
     # ---------- summary ----------
@@ -449,7 +456,7 @@ def main() -> None:
               f"broken(pass1 right->wrong)={n_newwrong}  still_wrong={n_stillwrong}")
         print(f"FP_halluc fixed={n_fp_fixed}   FN_expert fixed={n_fn_fixed}   "
               f"true defect kept={n_def_kept}   correct good kept={n_good_kept}   correct good broken={n_good_broken}")
-        print(f"wrote {args.answer_file} ({len(answers)} entries)")
+        print(f"wrote {answer_path} ({len(answers)} entries)")
 
 
 if __name__ == "__main__":

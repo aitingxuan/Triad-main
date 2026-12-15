@@ -57,13 +57,13 @@ fi
 
 decode_tag="_rm${ref_mode}_rk${ref_k}_trg${trigger}"
 ans_path=$model_p/ans_${dataset}_${word_on}_0shot_randomroi${expert}_${text_src#config:}${decode_tag}.json
-csv_path=$model_path/result_${dataset}_${expert}_${ref_mode}_${ref_k}_${trigger}.csv
+csv_path=$model_p/result_${dataset}_${expert}_${ref_mode}_${ref_k}_${trigger}.csv
 
 mkdir -p "$model_p"
 
 echo "refcompare $model_name dataset=$dataset subset=$subset GPU=$gpu"
 echo "  mode=$ref_mode ref_k=$ref_k trigger=$trigger text_src=$text_src"
-echo "  -> ans: $d_path/$ans_path"
+echo "  -> ans: $ans_path"
 echo "  -> csv: $csv_path"
 
 ET_FLAG=""
@@ -74,8 +74,8 @@ fi
 python llava_eval/eval_ref_compare.py \
     --model-path "$model_path" \
     --ds "$dataset" \
-    --data_path "$d_path" \
-    --text_src "$text_src" \
+    --data-path "$d_path" \
+    --text-src "$text_src" \
     --subset "$subset" \
     --from "question${expert}.jsonl" \
     --to "$ans_path" \
@@ -88,5 +88,5 @@ python llava_eval/eval_ref_compare.py \
     --good-conf "$good_conf" \
     --seed "$seed"
 
-python llava_eval/collect_acc.py "$d_path/$ans_path" > "$csv_path"
+python llava_eval/collect_acc.py "$ans_path" > "$csv_path"
 echo "wrote $csv_path"
